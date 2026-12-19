@@ -1,0 +1,84 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read version
+        id: ver
+        shell: cmd
+        run: |
+          for /f "tokens=2 delims== " %%v in ('findstr /b "APP_VERSION" AntigravityModelManager.py') do set VER=%%~v
+          echo version=%VER%>>%GITHUB_OUTPUT%
+          echo APP_VERSION=%VER%
+
+      - name: Check tag matches version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: cmd
+        run: |
+          if not "${{ github.ref_name }}"=="v${{ steps.ver.outputs.version }}" (
+            echo Tag ${{ github.ref_name }} does not match APP_VERSION v${{ steps.ver.outputs.version }}
+            exit /b 1
+          )
+
+      - name: Build EXE
+        shell: cmd
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+          pyinstaller --onefile --windowed --name AntigravityModelManager AntigravityModelManager.py
+
+      - name: Checksum
+        shell: cmd
+        run: |
+          cd dist
+          certutil -hashfile AntigravityModelManager.exe SHA256 > hash.tmp
+          for /f "skip=1 tokens=*" %%h in (hash.tmp) do if not defined HASH set HASH=%%h
+          echo %HASH%  AntigravityModelManager.exe> SHA256SUMS.txt
+          del hash.tmp
+          type SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityModelManager-${{ steps.ver.outputs.version }}
+          path: |
+            dist/AntigravityModelManager.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish prerelease (main push)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}-build.${{ github.run_number }}
+          name: v${{ steps.ver.outputs.version }}-build.${{ github.run_number }}
+          prerelease: true
+          files: |
+            dist/AntigravityModelManager.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish stable release (tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Antigravity Model Manager ${{ github.ref_name }}
+          prerelease: false
+          make_latest: true
+          files: |
+            dist/AntigravityModelManager.exe
+            dist/SHA256SUMS.txt
