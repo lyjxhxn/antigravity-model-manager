@@ -5,6 +5,17 @@ Antigravity 自定义模型管理工具（Windows GUI，Python + tkinter，纯�
 配合 [antigravity-add-model](https://github.com/vahapogut/antigravity-add-model) 补丁使用，
 直接管理 `~/.gemini/antigravity/custom_models.json`，不用切回英文界面添加模型。
 
+## 前提：必须先装 antigravity-add-model 补丁
+
+本工具只是配置管理器，本身不依赖补丁的代码；但自定义模型能出现在
+Antigravity 列表里并真正发请求，靠的是 antigravity-add-model 补丁。
+官方原版不读 `custom_models.json`，没装补丁时用本工具改配置不会有任何效果。
+密钥的加密格式也是补丁定义的：本工具写入明文密钥并标记 `encrypted=false`，
+由补丁在 Antigravity 启动时自动加密保存。
+
+请先按 [antigravity-add-model](https://github.com/vahapogut/antigravity-add-model)
+的说明装好补丁并确认自定义模型可用，再使用本工具。
+
 ## 功能
 
 - 从 API 拉取模型列表（`GET {链接}/models`），复选框勾选 = 已添加/将添加，取消勾选 = 将移除
