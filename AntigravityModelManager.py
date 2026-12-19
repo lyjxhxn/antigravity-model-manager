@@ -29,7 +29,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 CONFIG_PATH = Path(os.environ.get(
     "ANTIGRAVITY_CUSTOM_MODELS",
@@ -618,11 +618,7 @@ def main():
                     model_id = m.get("externalModelName", "")
                     break
         if not model_id:
-            checked = [mid for mid in state["fetched"] if state["checks"][mid].get()]
-            model_id = checked[0] if checked else manual_var.get().strip().split(",")[0].strip()
-        if not model_id:
-            messagebox.showwarning("没选模型",
-                                   "先在下方列表选中一个模型，或勾选/手动输入一个模型 ID")
+            messagebox.showwarning("没选模型", "先在下方模型列表里选中一个模型再测试")
             return
         if not key and not messagebox.askyesno(
                 "没填密钥", "没填密钥（配置里的旧密钥读不出来）。本地无鉴权服务可继续，确定测试吗？"):
@@ -645,7 +641,6 @@ def main():
     fetch_btn.pack(side="left")
     ttk.Button(btns, text="应用勾选到待保存列表", command=apply_checks).pack(side="left", padx=6)
     ttk.Button(btns, text="测试连接", command=do_test_connection).pack(side="left")
-    ttk.Button(btns, text="测试选中模型", command=do_test_model).pack(side="left", padx=6)
     manual_var = tk.StringVar()
     ttk.Label(btns, text="或手动输入模型 ID（逗号分隔）").pack(side="left", padx=(10, 4))
     ttk.Entry(btns, textvariable=manual_var, width=30).pack(side="left")
@@ -727,6 +722,7 @@ def main():
     ttk.Button(ops, text="把上面设置应用到选中模型", command=lambda: do_update(False)).pack(side="left")
     ttk.Button(ops, text="应用到全部模型", command=lambda: do_update(True)).pack(side="left", padx=6)
     ttk.Button(ops, text="移除选中模型", command=do_remove).pack(side="left")
+    ttk.Button(ops, text="测试选中模型", command=do_test_model).pack(side="left", padx=6)
     ttk.Button(ops, text="放弃修改并刷新", command=reload).pack(side="right")
 
     # 底部：统一保存
