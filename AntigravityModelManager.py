@@ -29,7 +29,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.2.0"
 
 CONFIG_PATH = Path(os.environ.get(
     "ANTIGRAVITY_CUSTOM_MODELS",
@@ -327,21 +327,35 @@ def main():
 
     root = tk.Tk()
     root.title(f"Antigravity 模型管理 v{APP_VERSION}")
-    root.geometry("900x700")
-    root.minsize(780, 600)
+    root.geometry("980x760")
+    root.minsize(860, 640)
 
-    # data = 磁盘上的配置；work = 内存中的待保存副本，所有修改先改 work，
-    # 点「保存」才一次性写入 JSON。
+    # data = 磁盘配置；work = 待保存副本。所有修改先改 work，点保存才写 JSON。
     state = {"data": {"models": []}, "work": {"models": []},
-             "fetched": [], "checks": {}, "dirty": False,
-             "provider": "custom", "format_dirty": False}
+             "fetched": [], "checks": {}, "dirty": False, "provider": "custom"}
 
-    def set_dirty(flag=True):
-        state["dirty"] = flag
-        save_btn.config(state="normal" if flag else "disabled",
-                        text="保存到配置文件 ●" if flag else "保存到配置文件")
-        if flag:
-            status.set("有未保存的修改，确认无误后点「保存到配置文件」才会写入 JSON。")
+    def change_summary():
+        old = {m.get("name"): m for m in state["data"]["models"]}
+        new = {m.get("name"): m for m in state["work"]["models"]}
+        added = [new[k].get("displayName", k) for k in new if k not in old]
+        removed = [old[k].get("displayName", k) for k in old if k not in new]
+        modified = [new[k].get("displayName", k) for k in new
+                    if k in old and new[k] != old[k]]
+        parts = []
+        if added:
+            parts.append(f"新增 {len(added)}（{', '.join(added[:3])}）")
+        if removed:
+            parts.append(f"移除 {len(removed)}（{', '.join(removed[:3])}）")
+        if modified:
+            parts.append(f"修改 {len(modified)}（{', '.join(modified[:3])}）")
+        return "；".join(parts)
+
+    def set_dirty():
+        summary = change_summary()
+        state["dirty"] = bool(summary)
+        save_btn.config(state="normal" if summary else "disabled",
+                        text="保存到配置文件 ●" if summary else "保存到配置文件")
+        pending.set(f"未保存修改：{summary}" if summary else "没有未保存的修改")
 
     def reload():
         try:
@@ -353,25 +367,34 @@ def main():
         template = pick_template(state["work"]["models"])
         if template and not url_var.get():
             url_var.set(template.get("apiUrl", ""))
-            fmt = template.get("apiFormat") or "openai"
-            for label, value in API_FORMATS.items():
-                if value == fmt:
-                    format_var.set(label)
+            set_format_box(format_var, template.get("apiFormat") or "openai")
             state["provider"] = template.get("provider") or "custom"
-            state["format_dirty"] = False
         refresh_table()
         refresh_checks()
-        set_dirty(False)
+        set_dirty()
         status.set(f"配置文件：{CONFIG_PATH}    现有模型 {len(state['work']['models'])} 个")
 
-    def refresh_table():
+    def set_format_box(var, fmt):
+        for label, value in API_FORMATS.items():
+            if value == fmt:
+                var.set(label)
+                return
+        var.set("OpenAI 兼容 (openai)")
+
+    def refresh_table(keep_selection=True):
+        selected = list(tree.selection()) if keep_selection else []
         for row in tree.get_children():
             tree.delete(row)
         for m in state["work"]["models"]:
             tree.insert("", "end", iid=m.get("name"), values=(
+                "启用" if m.get("enabled", True) else "禁用",
                 m.get("displayName", ""), m.get("externalModelName", ""),
                 m.get("apiFormat", "openai"), m.get("apiUrl", ""),
                 m.get("contextWindow", ""), m.get("maxOutputTokens", "")))
+        alive = [s for s in selected if tree.exists(s)]
+        if alive:
+            tree.selection_set(alive)
+        load_editor()
 
     def existing_ids_for_url():
         url = normalize_url(url_var.get().strip())
@@ -379,35 +402,33 @@ def main():
                 if normalize_url(m.get("apiUrl") or "") == url}
 
     def refresh_checks():
-        """按当前链接下已添加的模型，刷新复选框勾选状态。"""
         existing = existing_ids_for_url()
         for mid, var in state["checks"].items():
             var.set(mid in existing)
 
-    # 顶部：连接设置
-    conn = ttk.LabelFrame(root, text="API 连接（拉取模型 / 添加新模型 / 更换已有模型共用）")
-    conn.pack(fill="x", padx=10, pady=(10, 6))
-    url_var, key_var = tk.StringVar(), tk.StringVar()
-    ttk.Label(conn, text="API 链接").grid(row=0, column=0, padx=6, pady=6, sticky="e")
-    url_entry = ttk.Entry(conn, textvariable=url_var, width=52)
-    url_entry.grid(row=0, column=1, pady=6, sticky="we")
-    ttk.Label(conn, text="API 密钥").grid(row=0, column=2, padx=6, pady=6, sticky="e")
-    ttk.Entry(conn, textvariable=key_var, width=34, show="*").grid(row=0, column=3, pady=6, sticky="we")
-    conn.columnconfigure(1, weight=1)
-    ttk.Label(conn, text="密钥不回显；配置里的旧密钥是加密的，拉取/测试时需手动填。改链接后复选框按该链接下已添加的模型显示。",
-              foreground="#666").grid(row=2, column=1, columnspan=3, sticky="w", pady=(0, 6))
-    url_entry.bind("<FocusOut>", lambda _e: refresh_checks())
+    # ===== 上块：添加模型 =====
+    add_box = ttk.LabelFrame(root, text="添加模型（选服务商/协议，拉取后勾选添加）")
+    add_box.pack(fill="x", padx=10, pady=(10, 6))
 
     preset_var = tk.StringVar(value="自定义")
     format_var = tk.StringVar(value="OpenAI 兼容 (openai)")
-    ttk.Label(conn, text="服务商预设").grid(row=1, column=0, padx=6, pady=(0, 6), sticky="e")
-    preset_box = ttk.Combobox(conn, textvariable=preset_var, values=list(PRESETS),
-                              state="readonly", width=24)
-    preset_box.grid(row=1, column=1, pady=(0, 6), sticky="w")
-    ttk.Label(conn, text="协议").grid(row=1, column=2, padx=6, pady=(0, 6), sticky="e")
-    format_box = ttk.Combobox(conn, textvariable=format_var, values=list(API_FORMATS),
-                              state="readonly", width=32)
-    format_box.grid(row=1, column=3, pady=(0, 6), sticky="w")
+    url_var, key_var = tk.StringVar(), tk.StringVar()
+
+    ttk.Label(add_box, text="服务商预设").grid(row=0, column=0, padx=6, pady=6, sticky="e")
+    preset_box = ttk.Combobox(add_box, textvariable=preset_var, values=list(PRESETS),
+                              state="readonly", width=20)
+    preset_box.grid(row=0, column=1, pady=6, sticky="w")
+    ttk.Label(add_box, text="协议").grid(row=0, column=2, padx=6, pady=6, sticky="e")
+    ttk.Combobox(add_box, textvariable=format_var, values=list(API_FORMATS),
+                 state="readonly", width=30).grid(row=0, column=3, pady=6, sticky="w")
+    ttk.Label(add_box, text="API 链接").grid(row=1, column=0, padx=6, pady=(0, 6), sticky="e")
+    url_entry = ttk.Entry(add_box, textvariable=url_var)
+    url_entry.grid(row=1, column=1, columnspan=3, pady=(0, 6), sticky="we")
+    ttk.Label(add_box, text="API 密钥").grid(row=1, column=4, padx=6, pady=(0, 6), sticky="e")
+    ttk.Entry(add_box, textvariable=key_var, width=30, show="*").grid(
+        row=1, column=5, pady=(0, 6), sticky="we")
+    add_box.columnconfigure(1, weight=1)
+    url_entry.bind("<FocusOut>", lambda _e: refresh_checks())
 
     def current_format():
         return API_FORMATS.get(format_var.get(), "openai")
@@ -415,56 +436,45 @@ def main():
     def on_preset(_e=None):
         provider, fmt, url = PRESETS[preset_var.get()]
         state["provider"] = provider
-        state["format_dirty"] = True
-        for label, value in API_FORMATS.items():
-            if value == fmt:
-                format_var.set(label)
+        set_format_box(format_var, fmt)
         if url:
             url_var.set(url)
         refresh_checks()
-
     preset_box.bind("<<ComboboxSelected>>", on_preset)
-    format_box.bind("<<ComboboxSelected>>",
-                    lambda _e: state.__setitem__("format_dirty", True))
-
-    # 中部：拉取 + 复选框列表
-    add_box = ttk.LabelFrame(root, text="拉取模型（勾选 = 已添加/将添加，取消勾选 = 将移除，点保存才生效）")
-    add_box.pack(fill="x", padx=10, pady=6)
 
     search_var = tk.StringVar()
     search_row = ttk.Frame(add_box)
-    search_row.grid(row=0, column=0, columnspan=2, padx=6, pady=(6, 0), sticky="we")
+    search_row.grid(row=2, column=0, columnspan=4, padx=6, sticky="we")
     ttk.Label(search_row, text="搜索过滤").pack(side="left")
     ttk.Entry(search_row, textvariable=search_var).pack(side="left", fill="x", expand=True, padx=6)
     search_count = ttk.Label(search_row, text="", foreground="#666")
     search_count.pack(side="left")
 
-    canvas = tk.Canvas(add_box, height=150, highlightthickness=1, highlightbackground="#ccc")
+    canvas = tk.Canvas(add_box, height=120, highlightthickness=1, highlightbackground="#ccc")
     scrollbar = ttk.Scrollbar(add_box, orient="vertical", command=canvas.yview)
     check_frame = ttk.Frame(canvas)
     check_frame.bind("<Configure>",
                      lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
     canvas.create_window((0, 0), window=check_frame, anchor="nw")
     canvas.configure(yscrollcommand=scrollbar.set)
-    canvas.grid(row=1, column=0, rowspan=3, padx=(6, 0), pady=6, sticky="nsew")
-    scrollbar.grid(row=1, column=1, rowspan=3, pady=6, sticky="ns")
-    add_box.columnconfigure(0, weight=1)
+    canvas.grid(row=3, column=0, columnspan=3, padx=(6, 0), pady=6, sticky="nsew")
+    scrollbar.grid(row=3, column=3, pady=6, sticky="ns")
     canvas.bind_all("<MouseWheel>",
                     lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
 
     ctx_var, out_var, prefix_var = (tk.StringVar(value="1048576"),
                                     tk.StringVar(value="65536"), tk.StringVar())
-    ttk.Label(add_box, text="上下文大小").grid(row=1, column=2, padx=6, sticky="e")
-    ttk.Entry(add_box, textvariable=ctx_var, width=14).grid(row=1, column=3, sticky="w")
-    ttk.Label(add_box, text="最大输出").grid(row=2, column=2, padx=6, sticky="e")
-    ttk.Entry(add_box, textvariable=out_var, width=14).grid(row=2, column=3, sticky="w")
-    ttk.Label(add_box, text="显示名前缀").grid(row=3, column=2, padx=6, sticky="e")
-    ttk.Entry(add_box, textvariable=prefix_var, width=14).grid(row=3, column=3, sticky="w")
-    ttk.Label(add_box, text="新模型用上面的上下文/输出，留空 = 沿用模板", foreground="#666").grid(
-        row=0, column=2, columnspan=2, sticky="w", padx=6, pady=(6, 0))
+    opts = ttk.Frame(add_box)
+    opts.grid(row=2, column=4, columnspan=2, rowspan=2, padx=6, sticky="nw")
+    ttk.Label(opts, text="新模型上下文").grid(row=0, column=0, sticky="e", pady=2)
+    ttk.Entry(opts, textvariable=ctx_var, width=14).grid(row=0, column=1, pady=2)
+    ttk.Label(opts, text="新模型最大输出").grid(row=1, column=0, sticky="e", pady=2)
+    ttk.Entry(opts, textvariable=out_var, width=14).grid(row=1, column=1, pady=2)
+    ttk.Label(opts, text="显示名前缀").grid(row=2, column=0, sticky="e", pady=2)
+    ttk.Entry(opts, textvariable=prefix_var, width=14).grid(row=2, column=1, pady=2)
+    ttk.Label(opts, text="留空 = 沿用模板", foreground="#666").grid(row=3, column=0, columnspan=2)
 
     def render_checks():
-        """按搜索框内容过滤显示复选框；勾选状态保存在 state["checks"]，过滤不丢失。"""
         for child in check_frame.winfo_children():
             child.destroy()
         keyword = search_var.get().strip().lower()
@@ -472,8 +482,8 @@ def main():
         for mid in state["fetched"]:
             if keyword and keyword not in mid.lower():
                 continue
-            ttk.Checkbutton(check_frame, text=mid, variable=state["checks"][mid],
-                            command=lambda: set_dirty(True)).pack(anchor="w", padx=4)
+            ttk.Checkbutton(check_frame, text=mid,
+                            variable=state["checks"][mid]).pack(anchor="w", padx=4)
             shown += 1
         if state["fetched"]:
             search_count.config(text=f"{shown}/{len(state['fetched'])}")
@@ -507,84 +517,9 @@ def main():
                 state["fetched"] = ids
                 build_checks(ids)
                 status.set(f"拉取到 {len(ids)} 个模型，已添加的默认勾选；"
-                           "改完勾选后点「应用勾选到待保存列表」，最后点保存。")
+                           "勾好后点「添加勾选的模型」。")
             root.after(0, done)
         threading.Thread(target=work, daemon=True).start()
-
-    def apply_checks():
-        """把复选框状态应用到待保存副本（不写文件）。"""
-        if not state["fetched"]:
-            messagebox.showwarning("还没拉取", "先点「拉取模型列表」")
-            return
-        url = normalize_url(url_var.get().strip())
-        existing = existing_ids_for_url()
-        checked = {mid for mid, var in state["checks"].items() if var.get()}
-        to_add = [mid for mid in state["fetched"] if mid in checked and mid not in existing]
-        to_remove = [mid for mid in state["fetched"] if mid not in checked and mid in existing]
-
-        manual = manual_var.get().strip()
-        if manual:
-            to_add += [s.strip() for s in re.split(r"[,;\s]+", manual) if s.strip()]
-            manual_var.set("")
-
-        if not to_add and not to_remove:
-            messagebox.showinfo("没有变化", "勾选状态和当前列表一致，没有要应用的修改。")
-            return
-        if to_remove and not messagebox.askyesno(
-                "确认移除",
-                "取消勾选的模型将从待保存列表移除（点保存后才写文件）：\n"
-                + "\n".join(to_remove)):
-            return
-
-        use_empty_key = False
-        template = pick_template(state["work"]["models"])
-        if (to_add and url and template
-                and url != normalize_url(template.get("apiUrl") or "")
-                and not key_var.get().strip()):
-            choice = messagebox.askyesnocancel(
-                "新链接没填密钥",
-                "你填了新链接但没填密钥。直接沿用模板密钥的话，它之后会被发送到新链接。\n\n"
-                "是 = 确认沿用模板密钥\n否 = 使用空密钥（本地无鉴权服务）\n取消 = 不应用")
-            if choice is None:
-                return
-            use_empty_key = not choice
-
-        try:
-            ctx = parse_int(ctx_var.get(), "上下文大小")
-            out = parse_int(out_var.get(), "最大输出")
-            removed = 0
-            if to_remove:
-                # 只移除当前链接下的同名模型，其他连接的不动。
-                keep = [m for m in state["work"]["models"]
-                        if not (m.get("externalModelName") in to_remove
-                                and normalize_url(m.get("apiUrl") or "") == url)]
-                if not keep:
-                    raise ValueError("不能移除全部模型")
-                removed = len(state["work"]["models"]) - len(keep)
-                state["work"]["models"] = keep
-            added, skipped = add_models(
-                state["work"], to_add,
-                api_url=url_var.get().strip(), api_key=key_var.get().strip(),
-                context_window=ctx, max_output=out,
-                display_prefix=prefix_var.get().strip(),
-                use_empty_key=use_empty_key,
-                api_format=current_format(), provider=state["provider"]) if to_add else ([], [])
-        except Exception as e:
-            messagebox.showerror("应用失败", str(e))
-            state["work"] = copy.deepcopy(state["data"]) if not state["dirty"] else state["work"]
-            refresh_table()
-            return
-        refresh_table()
-        refresh_checks()
-        set_dirty(True)
-        msg = []
-        if added:
-            msg.append("待添加：" + ", ".join(added))
-        if removed:
-            msg.append(f"待移除 {removed} 个")
-        if skipped:
-            msg.append("已存在跳过：" + ", ".join(skipped))
-        status.set("；".join(msg) + "。确认无误后点「保存到配置文件」。")
 
     def do_test_connection():
         url, key = url_var.get().strip(), key_var.get().strip()
@@ -605,26 +540,204 @@ def main():
                                    messagebox.showinfo("测试连接", msg)))
         threading.Thread(target=work, daemon=True).start()
 
-    def do_test_model():
-        # 用选中模型自己保存的链接和协议测试；密钥读不出加密值，用上面填的。
-        key = key_var.get().strip()
-        model_id, url, fmt = "", "", "openai"
-        names = selected_names()
-        if names:
-            for m in state["work"]["models"]:
-                if m.get("name") == names[0]:
-                    model_id = m.get("externalModelName", "")
-                    url = m.get("apiUrl", "")
-                    fmt = m.get("apiFormat") or "openai"
-                    break
-        if not model_id:
-            messagebox.showwarning("没选模型", "先在下方模型列表里选中一个模型再测试")
+    def apply_add():
+        """勾选的新增、取消勾选的移除，直接进待保存列表。"""
+        url = normalize_url(url_var.get().strip())
+        existing = existing_ids_for_url()
+        checked = {mid for mid, var in state["checks"].items() if var.get()}
+        to_add = [mid for mid in state["fetched"] if mid in checked and mid not in existing]
+        to_remove = [mid for mid in state["fetched"] if mid not in checked and mid in existing]
+        manual = manual_var.get().strip()
+        if manual:
+            to_add += [s.strip() for s in re.split(r"[,;\s]+", manual) if s.strip()]
+            manual_var.set("")
+        if not to_add and not to_remove:
+            messagebox.showinfo("没有变化", "先拉取并勾选要添加的模型，或手动输入模型 ID。")
             return
+        if to_remove and not messagebox.askyesno(
+                "确认移除", "取消勾选的模型将从待保存列表移除：\n" + "\n".join(to_remove)):
+            return
+        use_empty_key = False
+        template = pick_template(state["work"]["models"])
+        if (to_add and url and template
+                and url != normalize_url(template.get("apiUrl") or "")
+                and not key_var.get().strip()):
+            choice = messagebox.askyesnocancel(
+                "新链接没填密钥",
+                "你填了新链接但没填密钥。直接沿用模板密钥的话，它之后会被发送到新链接。\n\n"
+                "是 = 确认沿用模板密钥\n否 = 使用空密钥（本地无鉴权服务）\n取消 = 不添加")
+            if choice is None:
+                return
+            use_empty_key = not choice
+        try:
+            ctx = parse_int(ctx_var.get(), "上下文大小")
+            out = parse_int(out_var.get(), "最大输出")
+            removed = 0
+            if to_remove:
+                keep = [m for m in state["work"]["models"]
+                        if not (m.get("externalModelName") in to_remove
+                                and normalize_url(m.get("apiUrl") or "") == url)]
+                if not keep:
+                    raise ValueError("不能移除全部模型")
+                removed = len(state["work"]["models"]) - len(keep)
+                state["work"]["models"] = keep
+            added, skipped = add_models(
+                state["work"], to_add,
+                api_url=url_var.get().strip(), api_key=key_var.get().strip(),
+                context_window=ctx, max_output=out,
+                display_prefix=prefix_var.get().strip(),
+                use_empty_key=use_empty_key,
+                api_format=current_format(), provider=state["provider"]) if to_add else ([], [])
+        except Exception as e:
+            messagebox.showerror("添加失败", str(e))
+            return
+        refresh_table()
+        refresh_checks()
+        set_dirty()
+        msg = []
+        if added:
+            msg.append("已加入待保存：" + ", ".join(added))
+        if removed:
+            msg.append(f"待移除 {removed} 个")
+        if skipped:
+            msg.append("已存在跳过：" + ", ".join(skipped))
+        status.set("；".join(msg) + "。确认无误后点「保存到配置文件」。")
+
+    btns = ttk.Frame(add_box)
+    btns.grid(row=4, column=0, columnspan=6, padx=6, pady=(0, 6), sticky="w")
+    fetch_btn = ttk.Button(btns, text="拉取模型列表", command=do_fetch)
+    fetch_btn.pack(side="left")
+    ttk.Button(btns, text="测试连接", command=do_test_connection).pack(side="left", padx=6)
+    ttk.Button(btns, text="添加勾选的模型", command=apply_add).pack(side="left")
+    manual_var = tk.StringVar()
+    ttk.Label(btns, text="或手动输入模型 ID（逗号分隔）").pack(side="left", padx=(10, 4))
+    ttk.Entry(btns, textvariable=manual_var, width=28).pack(side="left")
+
+    # ===== 下块：已有模型 + 编辑面板 =====
+    exist_box = ttk.LabelFrame(root, text="已有模型（点选后在右侧编辑，点保存才写入 JSON）")
+    exist_box.pack(fill="both", expand=True, padx=10, pady=6)
+
+    cols = ("enabled", "display", "id", "fmt", "url", "ctx", "out")
+    tree = ttk.Treeview(exist_box, columns=cols, show="headings",
+                        selectmode="extended", height=8)
+    for col, title, width in [("enabled", "状态", 50), ("display", "显示名", 160),
+                              ("id", "模型 ID", 160), ("fmt", "协议", 75),
+                              ("url", "API 链接", 220), ("ctx", "上下文", 85),
+                              ("out", "最大输出", 85)]:
+        tree.heading(col, text=title)
+        tree.column(col, width=width, anchor="w")
+    tree.grid(row=0, column=0, padx=6, pady=6, sticky="nsew")
+    exist_box.columnconfigure(0, weight=1)
+    exist_box.rowconfigure(0, weight=1)
+
+    editor = ttk.LabelFrame(exist_box, text="编辑选中模型")
+    editor.grid(row=0, column=1, padx=(0, 6), pady=6, sticky="ns")
+    ed_display, ed_id, ed_url, ed_key = (tk.StringVar(), tk.StringVar(),
+                                         tk.StringVar(), tk.StringVar())
+    ed_format = tk.StringVar(value="OpenAI 兼容 (openai)")
+    ed_ctx, ed_out = tk.StringVar(), tk.StringVar()
+    ed_enabled = tk.BooleanVar(value=True)
+    ed_hint = tk.StringVar(value="在左侧点选一个模型")
+    ttk.Label(editor, textvariable=ed_hint, foreground="#666").grid(
+        row=0, column=0, columnspan=2, padx=6, pady=(6, 2), sticky="w")
+    rows = [("显示名", ttk.Entry(editor, textvariable=ed_display, width=30)),
+            ("模型 ID", ttk.Entry(editor, textvariable=ed_id, width=30)),
+            ("协议", ttk.Combobox(editor, textvariable=ed_format,
+                                  values=list(API_FORMATS), state="readonly", width=28)),
+            ("API 链接", ttk.Entry(editor, textvariable=ed_url, width=30)),
+            ("新密钥（空=不换）", ttk.Entry(editor, textvariable=ed_key, width=30, show="*")),
+            ("上下文大小", ttk.Entry(editor, textvariable=ed_ctx, width=30)),
+            ("最大输出", ttk.Entry(editor, textvariable=ed_out, width=30))]
+    for i, (label, widget) in enumerate(rows, start=1):
+        ttk.Label(editor, text=label).grid(row=i, column=0, padx=6, pady=2, sticky="e")
+        widget.grid(row=i, column=1, padx=(0, 6), pady=2, sticky="w")
+    ttk.Checkbutton(editor, text="启用这个模型", variable=ed_enabled).grid(
+        row=8, column=1, sticky="w", pady=2)
+
+    def selected_models():
+        names = list(tree.selection())
+        return [m for m in state["work"]["models"] if m.get("name") in names]
+
+    def load_editor():
+        models = selected_models()
+        if len(models) == 1:
+            m = models[0]
+            ed_hint.set(f"正在编辑：{m.get('displayName', '')}")
+            ed_display.set(m.get("displayName", ""))
+            ed_id.set(m.get("externalModelName", ""))
+            set_format_box(ed_format, m.get("apiFormat") or "openai")
+            ed_url.set(m.get("apiUrl", ""))
+            ed_key.set("")
+            ed_ctx.set(m.get("contextWindow", ""))
+            ed_out.set(m.get("maxOutputTokens", ""))
+            ed_enabled.set(bool(m.get("enabled", True)))
+        elif len(models) > 1:
+            ed_hint.set(f"已选 {len(models)} 个：只能批量改上下文/最大输出")
+        else:
+            ed_hint.set("在左侧点选一个模型")
+
+    tree.bind("<<TreeviewSelect>>", lambda _e: load_editor())
+
+    def do_apply_edit():
+        models = selected_models()
+        if not models:
+            messagebox.showwarning("没选模型", "先在左侧列表点选模型")
+            return
+        try:
+            ctx = parse_int(ed_ctx.get(), "上下文大小")
+            out = parse_int(ed_out.get(), "最大输出")
+            if len(models) > 1:
+                if ctx is None and out is None:
+                    messagebox.showwarning("没改动", "批量模式只能改上下文/最大输出，请先填")
+                    return
+                for m in models:
+                    if ctx is not None:
+                        m["contextWindow"] = ctx
+                    if out is not None:
+                        m["maxOutputTokens"] = out
+                status.set(f"已批量修改 {len(models)} 个模型的上下文/最大输出（待保存）。")
+            else:
+                m = models[0]
+                if not ed_display.get().strip() or not ed_id.get().strip():
+                    raise ValueError("显示名和模型 ID 不能为空")
+                m["displayName"] = ed_display.get().strip()
+                m["externalModelName"] = ed_id.get().strip()
+                m["apiFormat"] = API_FORMATS.get(ed_format.get(), "openai")
+                if ed_url.get().strip():
+                    m["apiUrl"] = validate_url(ed_url.get().strip())
+                if ed_key.get().strip():
+                    m["apiKey"] = ed_key.get().strip()
+                    m["encrypted"] = False
+                if ctx is not None:
+                    m["contextWindow"] = ctx
+                if out is not None:
+                    m["maxOutputTokens"] = out
+                m["enabled"] = bool(ed_enabled.get())
+                status.set(f"已修改 {m['displayName']}（待保存，点保存后写入 JSON）。")
+        except Exception as e:
+            messagebox.showerror("修改失败", str(e))
+            return
+        refresh_table()
+        refresh_checks()
+        set_dirty()
+
+    def do_test_model():
+        models = selected_models()
+        if len(models) != 1:
+            messagebox.showwarning("没选模型", "在左侧列表选中一个模型再测试")
+            return
+        m = models[0]
+        model_id = m.get("externalModelName", "")
+        url, fmt = m.get("apiUrl", ""), m.get("apiFormat") or "openai"
+        # 密钥优先用编辑面板填的新密钥，其次上方添加区的密钥。
+        key = ed_key.get().strip() or key_var.get().strip()
         if not url:
             messagebox.showwarning("缺链接", "这个模型没有保存 API 链接")
             return
         if not key and not messagebox.askyesno(
-                "没填密钥", "没填密钥（配置里的旧密钥读不出来）。本地无鉴权服务可继续，确定测试吗？"):
+                "没填密钥",
+                "没填密钥（配置里的旧密钥读不出来）。\n"
+                "在编辑面板「新密钥」或上方密钥框填一下；本地无鉴权服务可直接继续。确定测试吗？"):
             return
         status.set(f"测试模型 {model_id} 生成中…")
 
@@ -638,101 +751,41 @@ def main():
                                    messagebox.showinfo("测试模型", msg)))
         threading.Thread(target=work, daemon=True).start()
 
-    btns = ttk.Frame(add_box)
-    btns.grid(row=4, column=0, columnspan=4, padx=6, pady=(0, 6), sticky="w")
-    fetch_btn = ttk.Button(btns, text="拉取模型列表", command=do_fetch)
-    fetch_btn.pack(side="left")
-    ttk.Button(btns, text="应用勾选到待保存列表", command=apply_checks).pack(side="left", padx=6)
-    ttk.Button(btns, text="测试连接", command=do_test_connection).pack(side="left")
-    manual_var = tk.StringVar()
-    ttk.Label(btns, text="或手动输入模型 ID（逗号分隔）").pack(side="left", padx=(10, 4))
-    ttk.Entry(btns, textvariable=manual_var, width=30).pack(side="left")
-
-    # 下部：已有模型（待保存列表）
-    exist_box = ttk.LabelFrame(root, text="模型列表（待保存，点保存才写入 JSON）")
-    exist_box.pack(fill="both", expand=True, padx=10, pady=6)
-    cols = ("display", "id", "fmt", "url", "ctx", "out")
-    tree = ttk.Treeview(exist_box, columns=cols, show="headings", selectmode="extended", height=8)
-    for col, title, width in [("display", "显示名", 170), ("id", "模型 ID", 170),
-                              ("fmt", "协议", 80), ("url", "API 链接", 240),
-                              ("ctx", "上下文", 90), ("out", "最大输出", 90)]:
-        tree.heading(col, text=title)
-        tree.column(col, width=width, anchor="w")
-    tree.pack(fill="both", expand=True, padx=6, pady=6)
-
-    def selected_names():
-        return list(tree.selection())
-
-    def do_update(scope_all=False):
-        names = [m.get("name") for m in state["work"]["models"]] if scope_all \
-            else selected_names()
-        if not names:
-            messagebox.showwarning("没选模型", "先在列表里选中要修改的模型")
-            return
-        try:
-            ctx = parse_int(ctx_var.get(), "上下文大小")
-            out = parse_int(out_var.get(), "最大输出")
-            if (not url_var.get().strip() and not key_var.get().strip()
-                    and ctx is None and out is None and not state["format_dirty"]):
-                messagebox.showwarning("没改动", "链接、密钥、上下文、最大输出都是空的")
-                return
-            ids = {m.get("externalModelName") for m in state["work"]["models"]
-                   if m.get("name") in names}
-            # 按内部名精确更新，避免同 ID 不同连接互相影响。
-            count = 0
-            for m in state["work"]["models"]:
-                if m.get("name") not in names:
-                    continue
-                if url_var.get().strip():
-                    m["apiUrl"] = validate_url(url_var.get().strip())
-                if key_var.get().strip():
-                    m["apiKey"] = key_var.get().strip()
-                    m["encrypted"] = False
-                if ctx is not None:
-                    m["contextWindow"] = ctx
-                if out is not None:
-                    m["maxOutputTokens"] = out
-                if state["format_dirty"]:
-                    m["apiFormat"] = current_format()
-                    m["provider"] = state["provider"]
-                count += 1
-        except Exception as e:
-            messagebox.showerror("修改失败", str(e))
-            return
-        refresh_table()
-        refresh_checks()
-        set_dirty(True)
-        status.set(f"已把设置应用到 {count} 个待保存模型，点保存后写入 JSON。")
-
     def do_remove():
-        names = selected_names()
-        if not names:
-            messagebox.showwarning("没选模型", "先在列表里选中要移除的模型")
+        models = selected_models()
+        if not models:
+            messagebox.showwarning("没选模型", "先在左侧列表点选要移除的模型")
             return
-        if len(names) >= len(state["work"]["models"]):
+        if len(models) >= len(state["work"]["models"]):
             messagebox.showwarning("不能全删", "不能移除全部模型")
             return
-        if not messagebox.askyesno("确认移除", f"将从待保存列表移除 {len(names)} 个模型（点保存后才写文件）。"):
+        names = [m.get("displayName", "") for m in models]
+        if not messagebox.askyesno(
+                "确认移除", "将从待保存列表移除：\n" + "\n".join(names)):
             return
+        drop = {m.get("name") for m in models}
         state["work"]["models"] = [m for m in state["work"]["models"]
-                                   if m.get("name") not in names]
-        refresh_table()
+                                   if m.get("name") not in drop]
+        refresh_table(keep_selection=False)
         refresh_checks()
-        set_dirty(True)
+        set_dirty()
 
-    ops = ttk.Frame(exist_box)
-    ops.pack(fill="x", padx=6, pady=(0, 6))
-    ttk.Button(ops, text="把上面设置应用到选中模型", command=lambda: do_update(False)).pack(side="left")
-    ttk.Button(ops, text="应用到全部模型", command=lambda: do_update(True)).pack(side="left", padx=6)
-    ttk.Button(ops, text="移除选中模型", command=do_remove).pack(side="left")
-    ttk.Button(ops, text="测试选中模型", command=do_test_model).pack(side="left", padx=6)
-    ttk.Button(ops, text="放弃修改并刷新", command=reload).pack(side="right")
+    ed_btns = ttk.Frame(editor)
+    ed_btns.grid(row=9, column=0, columnspan=2, padx=6, pady=6, sticky="w")
+    ttk.Button(ed_btns, text="应用修改", command=do_apply_edit).pack(side="left")
+    ttk.Button(ed_btns, text="测试这个模型", command=do_test_model).pack(side="left", padx=6)
+    ttk.Button(ed_btns, text="移除", command=do_remove).pack(side="left")
 
-    # 底部：统一保存
+    # ===== 底部：待保存栏 =====
     bottom = ttk.Frame(root)
     bottom.pack(fill="x", padx=10, pady=(0, 10))
     status = tk.StringVar()
-    ttk.Label(bottom, textvariable=status, foreground="#444").pack(side="left", fill="x", expand=True)
+    pending = tk.StringVar()
+    ttk.Label(bottom, textvariable=status, foreground="#444").pack(
+        side="top", fill="x", anchor="w")
+    ttk.Label(bottom, textvariable=pending, foreground="#a60").pack(
+        side="left", fill="x", expand=True)
+    ttk.Button(bottom, text="放弃修改并刷新", command=reload).pack(side="right", padx=6)
 
     def do_save():
         if antigravity_running():
@@ -748,7 +801,7 @@ def main():
             return
         state["data"] = copy.deepcopy(state["work"])
         refresh_checks()
-        set_dirty(False)
+        set_dirty()
         status.set(f"已保存到 {CONFIG_PATH}（备份 {backup.name}）")
         messagebox.showinfo("保存完成",
                             f"已写入配置文件，备份：{backup.name}\n"
