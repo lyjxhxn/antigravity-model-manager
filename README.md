@@ -18,7 +18,12 @@ Antigravity 列表里并真正发请求，靠的是 antigravity-add-model 补丁
 
 ## 功能
 
-- 从 API 拉取模型列表（`GET {链接}/models`），复选框勾选 = 已添加/将添加，取消勾选 = 将移除
+- 从 API 拉取模型列表，复选框勾选 = 已添加/将添加，取消勾选 = 将移除
+- 支持上游四种协议 `apiFormat`：`openai` / `responses` / `anthropic` / `google`，
+  拉取列表和测试都按所选协议发请求（Anthropic 用 `x-api-key`，Gemini 用 `x-goog-api-key`）
+- 服务商预设：OpenAI、Anthropic、Google Gemini、OpenRouter、DeepSeek、Ollama、LM Studio，
+  选中自动填链接和协议
+- 测试连接（验链接+密钥+协议）和测试选中模型（发一条极短消息，显示耗时和回复片段）
 - 搜索框实时过滤模型，勾选状态不丢失
 - 给新模型或已有模型设置上下文大小 `contextWindow` / 最大输出 `maxOutputTokens`
 - 更换已有模型的 API 链接和密钥；添加新模型时也可指定不同的链接和密钥
@@ -38,7 +43,8 @@ python AntigravityModelManager.py
 - 配置里的旧密钥是加密存的，本工具读不出来，拉取模型时需手动填密钥。
 - 新填的密钥先以明文写入并标记 `encrypted=false`，Antigravity 下次启动会自动加密保存；
   加密完成前不要把 `custom_models.json` 发给任何人。
-- 新链接须为 OpenAI 兼容格式（`provider`/`apiFormat` 沿用模板条目）。
+- 协议要和链接匹配：比如直连 Anthropic 官方 API 选 `anthropic`，中转站一般选 `openai`。
+  给已有模型改协议时，先选预设/协议，再点「把上面设置应用到选中模型」。
 - 添加时填了新链接但没填密钥，工具会先确认是否沿用模板密钥，避免密钥被发到新主机。
 
 ## 自动编译

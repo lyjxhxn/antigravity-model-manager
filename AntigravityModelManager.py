@@ -4,7 +4,8 @@ Antigravity 自定义模型管理（GUI 版，纯标准库 tkinter）
 
 功能：
   - 查看 / 添加 / 移除 custom_models.json 里的模型
-  - 从 API 拉取模型列表（GET {链接}/models），多选批量添加
+  - 从 API 拉取模型列表，多选批量添加；支持 openai / responses / anthropic / google 四种协议
+  - 测试连接与测试模型生成（发一条极短消息，显示耗时和回复片段）
   - 给新模型或已有模型设置上下文大小 contextWindow / 最大输出 maxOutputTokens
   - 更换已有模型的 API 链接和密钥；添加新模型时也可指定不同的链接和密钥
 
@@ -12,7 +13,7 @@ Antigravity 自定义模型管理（GUI 版，纯标准库 tkinter）
   - 运行前请完全退出 Antigravity（包括托盘），否则退出时可能覆盖配置。
   - 配置里的密钥是加密存的，本工具读不出原密钥；拉取模型时请手动填密钥。
   - 新填的密钥先以明文写入并标记 encrypted=false，Antigravity 下次启动会自动加密。
-  - provider/apiFormat 沿用模板条目，新链接须为 OpenAI 兼容格式。
+  - 协议下拉框决定新模型的 apiFormat；常用服务商可选预设自动填链接和协议。
   - 每次写入前自动备份 custom_models.json.bak-时间戳。
 """
 import json
@@ -22,12 +23,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 CONFIG_PATH = Path(os.environ.get(
     "ANTIGRAVITY_CUSTOM_MODELS",
@@ -110,33 +112,122 @@ def parse_int(text, label):
     return value
 
 
-def fetch_model_ids(api_url, api_key="", timeout=20):
-    """GET {api_url}/models，返回模型 ID 列表。"""
-    url = validate_url(api_url) + "/models"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    if api_key:
-        req.add_header("Authorization", "Bearer " + api_key)
+# 上游 antigravity-add-model 支持的四种 apiFormat
+API_FORMATS = {
+    "OpenAI 兼容 (openai)": "openai",
+    "OpenAI Responses (responses)": "responses",
+    "Anthropic / Claude (anthropic)": "anthropic",
+    "Google Gemini (google)": "google",
+}
+
+# 常用服务商预设：名称 -> (provider, apiFormat, 默认链接)
+PRESETS = {
+    "自定义": ("custom", "openai", ""),
+    "OpenAI": ("openai", "openai", "https://api.openai.com/v1"),
+    "Anthropic": ("anthropic", "anthropic", "https://api.anthropic.com/v1"),
+    "Google Gemini": ("google", "google", "https://generativelanguage.googleapis.com/v1beta"),
+    "OpenRouter": ("openrouter", "openai", "https://openrouter.ai/api/v1"),
+    "DeepSeek": ("deepseek", "openai", "https://api.deepseek.com/v1"),
+    "Ollama 本地": ("ollama", "openai", "http://127.0.0.1:11434/v1"),
+    "LM Studio 本地": ("lmstudio", "openai", "http://127.0.0.1:1234/v1"),
+}
+
+
+def _headers(api_format, api_key):
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if api_format == "anthropic":
+        if api_key:
+            headers["x-api-key"] = api_key
+        headers["anthropic-version"] = "2023-06-01"
+    elif api_format == "google":
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+    elif api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    return headers
+
+
+def _request_json(method, url, api_format, api_key, body=None, timeout=30):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers=_headers(api_format, api_key))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+            return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"拉取失败：HTTP {e.code}（检查链接和密钥）") from e
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:200].strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code}" + (f"：{detail}" if detail else "")) from e
     except urllib.error.URLError as e:
-        raise RuntimeError(f"拉取失败：连不上 {url}（{e.reason}）") from e
-    items = payload.get("data") or payload.get("models") or []
+        raise RuntimeError(f"连不上 {url}（{e.reason}）") from e
+
+
+def fetch_model_ids(api_url, api_key="", timeout=20, api_format="openai"):
+    """按协议拉取模型 ID 列表。"""
+    base = validate_url(api_url)
+    payload = _request_json("GET", base + "/models", api_format, api_key, timeout=timeout)
     ids = []
-    for item in items:
-        mid = item.get("id") or item.get("name") if isinstance(item, dict) else str(item)
-        if mid and mid not in ids:
-            ids.append(mid)
+    if api_format == "google":
+        for item in payload.get("models") or []:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods") or []
+            if methods and "generateContent" not in methods:
+                continue
+            mid = (item.get("name") or "").removeprefix("models/")
+            if mid and mid not in ids:
+                ids.append(mid)
+    else:
+        for item in payload.get("data") or payload.get("models") or []:
+            mid = (item.get("id") or item.get("name")) if isinstance(item, dict) else str(item)
+            if mid and mid not in ids:
+                ids.append(mid)
     if not ids:
-        raise RuntimeError("接口返回了，但没解析到模型列表")
+        raise RuntimeError("接口返回了，但没解析到模型列表（检查协议选得对不对）")
     return ids
+
+
+def test_model(api_url, api_key, api_format, model_id, timeout=60):
+    """给模型发一条极短消息，返回 (耗时毫秒, 回复片段)。"""
+    base = validate_url(api_url)
+    start = time.time()
+    if api_format == "anthropic":
+        payload = _request_json("POST", base + "/messages", api_format, api_key, {
+            "model": model_id, "max_tokens": 16,
+            "messages": [{"role": "user", "content": "ping"}]}, timeout)
+        reply = "".join(b.get("text", "") for b in payload.get("content") or []
+                        if isinstance(b, dict))
+    elif api_format == "google":
+        payload = _request_json(
+            "POST", f"{base}/models/{model_id}:generateContent", api_format, api_key,
+            {"contents": [{"parts": [{"text": "ping"}]}],
+             "generationConfig": {"maxOutputTokens": 16}}, timeout)
+        parts = ((payload.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        reply = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+    elif api_format == "responses":
+        payload = _request_json("POST", base + "/responses", api_format, api_key, {
+            "model": model_id, "input": "ping", "max_output_tokens": 16}, timeout)
+        reply = payload.get("output_text") or ""
+        if not reply:
+            for item in payload.get("output") or []:
+                for part in (item.get("content") or []) if isinstance(item, dict) else []:
+                    if isinstance(part, dict):
+                        reply += part.get("text", "")
+    else:
+        payload = _request_json("POST", base + "/chat/completions", api_format, api_key, {
+            "model": model_id, "max_tokens": 16,
+            "messages": [{"role": "user", "content": "ping"}]}, timeout)
+        choices = payload.get("choices") or [{}]
+        reply = (choices[0].get("message") or {}).get("content") or ""
+    return int((time.time() - start) * 1000), (reply or "").strip()[:80]
 
 
 def add_models(data, model_ids, api_url="", api_key="",
                context_window=None, max_output=None, display_prefix="",
-               use_empty_key=False):
+               use_empty_key=False, api_format="", provider=""):
     """把 model_ids 加入 data，返回 (added, skipped)。
 
     同一个模型 ID 可以在不同连接上各加一份，内部名/显示名自动加后缀区分。
@@ -172,8 +263,14 @@ def add_models(data, model_ids, api_url="", api_key="",
         new["externalModelName"] = model_id
         if api_url:
             new["apiUrl"] = effective_url
-            # 换连接时不复制模板的自定义请求头和分组/兜底设置，避免冲突或泄漏。
-            for field in ("customHeaders", "effortGroup", "fallbackModels"):
+        if api_format:
+            new["apiFormat"] = api_format
+        if provider:
+            new["provider"] = provider
+        if api_url or (api_format and api_format != template.get("apiFormat")):
+            # 换连接/协议时不复制模板的自定义请求头和分组/兜底设置，避免冲突或泄漏。
+            for field in ("customHeaders", "effortGroup", "fallbackModels",
+                          "googleAccounts", "googleProject", "googlePool"):
                 new.pop(field, None)
         if use_empty_key:
             new["apiKey"] = ""
@@ -236,7 +333,8 @@ def main():
     # data = 磁盘上的配置；work = 内存中的待保存副本，所有修改先改 work，
     # 点「保存」才一次性写入 JSON。
     state = {"data": {"models": []}, "work": {"models": []},
-             "fetched": [], "checks": {}, "dirty": False}
+             "fetched": [], "checks": {}, "dirty": False,
+             "provider": "custom", "format_dirty": False}
 
     def set_dirty(flag=True):
         state["dirty"] = flag
@@ -255,6 +353,12 @@ def main():
         template = pick_template(state["work"]["models"])
         if template and not url_var.get():
             url_var.set(template.get("apiUrl", ""))
+            fmt = template.get("apiFormat") or "openai"
+            for label, value in API_FORMATS.items():
+                if value == fmt:
+                    format_var.set(label)
+            state["provider"] = template.get("provider") or "custom"
+            state["format_dirty"] = False
         refresh_table()
         refresh_checks()
         set_dirty(False)
@@ -266,8 +370,8 @@ def main():
         for m in state["work"]["models"]:
             tree.insert("", "end", iid=m.get("name"), values=(
                 m.get("displayName", ""), m.get("externalModelName", ""),
-                m.get("apiUrl", ""), m.get("contextWindow", ""),
-                m.get("maxOutputTokens", "")))
+                m.get("apiFormat", "openai"), m.get("apiUrl", ""),
+                m.get("contextWindow", ""), m.get("maxOutputTokens", "")))
 
     def existing_ids_for_url():
         url = normalize_url(url_var.get().strip())
@@ -290,9 +394,38 @@ def main():
     ttk.Label(conn, text="API 密钥").grid(row=0, column=2, padx=6, pady=6, sticky="e")
     ttk.Entry(conn, textvariable=key_var, width=34, show="*").grid(row=0, column=3, pady=6, sticky="we")
     conn.columnconfigure(1, weight=1)
-    ttk.Label(conn, text="密钥不回显；配置里的旧密钥是加密的，拉取时需手动填。改链接后复选框按该链接下已添加的模型显示。",
-              foreground="#666").grid(row=1, column=1, columnspan=3, sticky="w", pady=(0, 6))
+    ttk.Label(conn, text="密钥不回显；配置里的旧密钥是加密的，拉取/测试时需手动填。改链接后复选框按该链接下已添加的模型显示。",
+              foreground="#666").grid(row=2, column=1, columnspan=3, sticky="w", pady=(0, 6))
     url_entry.bind("<FocusOut>", lambda _e: refresh_checks())
+
+    preset_var = tk.StringVar(value="自定义")
+    format_var = tk.StringVar(value="OpenAI 兼容 (openai)")
+    ttk.Label(conn, text="服务商预设").grid(row=1, column=0, padx=6, pady=(0, 6), sticky="e")
+    preset_box = ttk.Combobox(conn, textvariable=preset_var, values=list(PRESETS),
+                              state="readonly", width=24)
+    preset_box.grid(row=1, column=1, pady=(0, 6), sticky="w")
+    ttk.Label(conn, text="协议").grid(row=1, column=2, padx=6, pady=(0, 6), sticky="e")
+    format_box = ttk.Combobox(conn, textvariable=format_var, values=list(API_FORMATS),
+                              state="readonly", width=32)
+    format_box.grid(row=1, column=3, pady=(0, 6), sticky="w")
+
+    def current_format():
+        return API_FORMATS.get(format_var.get(), "openai")
+
+    def on_preset(_e=None):
+        provider, fmt, url = PRESETS[preset_var.get()]
+        state["provider"] = provider
+        state["format_dirty"] = True
+        for label, value in API_FORMATS.items():
+            if value == fmt:
+                format_var.set(label)
+        if url:
+            url_var.set(url)
+        refresh_checks()
+
+    preset_box.bind("<<ComboboxSelected>>", on_preset)
+    format_box.bind("<<ComboboxSelected>>",
+                    lambda _e: state.__setitem__("format_dirty", True))
 
     # 中部：拉取 + 复选框列表
     add_box = ttk.LabelFrame(root, text="拉取模型（勾选 = 已添加/将添加，取消勾选 = 将移除，点保存才生效）")
@@ -362,7 +495,7 @@ def main():
 
         def work():
             try:
-                ids, err = fetch_model_ids(url, key), None
+                ids, err = fetch_model_ids(url, key, api_format=current_format()), None
             except Exception as e:
                 ids, err = [], str(e)
 
@@ -434,7 +567,8 @@ def main():
                 api_url=url_var.get().strip(), api_key=key_var.get().strip(),
                 context_window=ctx, max_output=out,
                 display_prefix=prefix_var.get().strip(),
-                use_empty_key=use_empty_key) if to_add else ([], [])
+                use_empty_key=use_empty_key,
+                api_format=current_format(), provider=state["provider"]) if to_add else ([], [])
         except Exception as e:
             messagebox.showerror("应用失败", str(e))
             state["work"] = copy.deepcopy(state["data"]) if not state["dirty"] else state["work"]
@@ -452,11 +586,66 @@ def main():
             msg.append("已存在跳过：" + ", ".join(skipped))
         status.set("；".join(msg) + "。确认无误后点「保存到配置文件」。")
 
+    def do_test_connection():
+        url, key = url_var.get().strip(), key_var.get().strip()
+        if not url:
+            messagebox.showwarning("缺链接", "先填 API 链接")
+            return
+        status.set("测试连接中…")
+
+        def work():
+            try:
+                start = time.time()
+                ids = fetch_model_ids(url, key, api_format=current_format())
+                msg = (f"连接正常：{current_format()} 协议拉到 {len(ids)} 个模型，"
+                       f"耗时 {int((time.time() - start) * 1000)} ms")
+            except Exception as e:
+                msg = f"连接失败：{e}"
+            root.after(0, lambda: (status.set(msg),
+                                   messagebox.showinfo("测试连接", msg)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def do_test_model():
+        url, key = url_var.get().strip(), key_var.get().strip()
+        if not url:
+            messagebox.showwarning("缺链接", "先填 API 链接")
+            return
+        model_id = ""
+        names = selected_names()
+        if names:
+            for m in state["work"]["models"]:
+                if m.get("name") == names[0]:
+                    model_id = m.get("externalModelName", "")
+                    break
+        if not model_id:
+            checked = [mid for mid in state["fetched"] if state["checks"][mid].get()]
+            model_id = checked[0] if checked else manual_var.get().strip().split(",")[0].strip()
+        if not model_id:
+            messagebox.showwarning("没选模型",
+                                   "先在下方列表选中一个模型，或勾选/手动输入一个模型 ID")
+            return
+        if not key and not messagebox.askyesno(
+                "没填密钥", "没填密钥（配置里的旧密钥读不出来）。本地无鉴权服务可继续，确定测试吗？"):
+            return
+        status.set(f"测试模型 {model_id} 生成中…")
+
+        def work():
+            try:
+                ms, reply = test_model(url, key, current_format(), model_id)
+                msg = f"模型 {model_id} 正常：耗时 {ms} ms，回复：{reply or '(空)'}"
+            except Exception as e:
+                msg = f"模型 {model_id} 测试失败：{e}"
+            root.after(0, lambda: (status.set(msg),
+                                   messagebox.showinfo("测试模型", msg)))
+        threading.Thread(target=work, daemon=True).start()
+
     btns = ttk.Frame(add_box)
     btns.grid(row=4, column=0, columnspan=4, padx=6, pady=(0, 6), sticky="w")
     fetch_btn = ttk.Button(btns, text="拉取模型列表", command=do_fetch)
     fetch_btn.pack(side="left")
     ttk.Button(btns, text="应用勾选到待保存列表", command=apply_checks).pack(side="left", padx=6)
+    ttk.Button(btns, text="测试连接", command=do_test_connection).pack(side="left")
+    ttk.Button(btns, text="测试选中模型", command=do_test_model).pack(side="left", padx=6)
     manual_var = tk.StringVar()
     ttk.Label(btns, text="或手动输入模型 ID（逗号分隔）").pack(side="left", padx=(10, 4))
     ttk.Entry(btns, textvariable=manual_var, width=30).pack(side="left")
@@ -464,10 +653,11 @@ def main():
     # 下部：已有模型（待保存列表）
     exist_box = ttk.LabelFrame(root, text="模型列表（待保存，点保存才写入 JSON）")
     exist_box.pack(fill="both", expand=True, padx=10, pady=6)
-    cols = ("display", "id", "url", "ctx", "out")
+    cols = ("display", "id", "fmt", "url", "ctx", "out")
     tree = ttk.Treeview(exist_box, columns=cols, show="headings", selectmode="extended", height=8)
-    for col, title, width in [("display", "显示名", 180), ("id", "模型 ID", 180),
-                              ("url", "API 链接", 260), ("ctx", "上下文", 90), ("out", "最大输出", 90)]:
+    for col, title, width in [("display", "显示名", 170), ("id", "模型 ID", 170),
+                              ("fmt", "协议", 80), ("url", "API 链接", 240),
+                              ("ctx", "上下文", 90), ("out", "最大输出", 90)]:
         tree.heading(col, text=title)
         tree.column(col, width=width, anchor="w")
     tree.pack(fill="both", expand=True, padx=6, pady=6)
@@ -484,7 +674,8 @@ def main():
         try:
             ctx = parse_int(ctx_var.get(), "上下文大小")
             out = parse_int(out_var.get(), "最大输出")
-            if not url_var.get().strip() and not key_var.get().strip() and ctx is None and out is None:
+            if (not url_var.get().strip() and not key_var.get().strip()
+                    and ctx is None and out is None and not state["format_dirty"]):
                 messagebox.showwarning("没改动", "链接、密钥、上下文、最大输出都是空的")
                 return
             ids = {m.get("externalModelName") for m in state["work"]["models"]
@@ -503,6 +694,9 @@ def main():
                     m["contextWindow"] = ctx
                 if out is not None:
                     m["maxOutputTokens"] = out
+                if state["format_dirty"]:
+                    m["apiFormat"] = current_format()
+                    m["provider"] = state["provider"]
                 count += 1
         except Exception as e:
             messagebox.showerror("修改失败", str(e))
