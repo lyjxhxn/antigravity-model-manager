@@ -1,0 +1,42 @@
+# Antigravity Model Manager
+
+Antigravity 自定义模型管理工具（Windows GUI，Python + tkinter，纯标准库）。
+
+配合 [antigravity-add-model](https://github.com/vahapogut/antigravity-add-model) 补丁使用，
+直接管理 `~/.gemini/antigravity/custom_models.json`，不用切回英文界面添加模型。
+
+## 功能
+
+- 从 API 拉取模型列表（`GET {链接}/models`），复选框勾选 = 已添加/将添加，取消勾选 = 将移除
+- 搜索框实时过滤模型，勾选状态不丢失
+- 给新模型或已有模型设置上下文大小 `contextWindow` / 最大输出 `maxOutputTokens`
+- 更换已有模型的 API 链接和密钥；添加新模型时也可指定不同的链接和密钥
+- 所有修改先在内存里预览，点「保存到配置文件」才一次性写入 JSON，写入前自动备份
+
+## 使用
+
+下载 Release 里的 `AntigravityModelManager.exe` 双击运行；或用 Python 直接运行：
+
+```powershell
+python AntigravityModelManager.py
+```
+
+注意：
+
+- 修改配置前请完全退出 Antigravity（包括托盘图标），否则它退出时可能覆盖配置。
+- 配置里的旧密钥是加密存的，本工具读不出来，拉取模型时需手动填密钥。
+- 新填的密钥先以明文写入并标记 `encrypted=false`，Antigravity 下次启动会自动加密保存；
+  加密完成前不要把 `custom_models.json` 发给任何人。
+- 新链接须为 OpenAI 兼容格式（`provider`/`apiFormat` 沿用模板条目）。
+- 添加时填了新链接但没填密钥，工具会先确认是否沿用模板密钥，避免密钥被发到新主机。
+
+## 自动编译
+
+- push 到 `main`：GitHub Actions 在 Windows 上编译，自动发布 Pre-release
+  `v{APP_VERSION}-build.{run}`，含单文件 EXE + `SHA256SUMS.txt`。
+- 打与 `APP_VERSION` 一致的 `vX.Y.Z` 标签：发布稳定版，Latest 只指稳定版。
+- 手动触发 workflow：只生成构建产物，不发布 Release。
+
+## License
+
+MIT
