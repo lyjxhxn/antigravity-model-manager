@@ -29,7 +29,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 CONFIG_PATH = Path(os.environ.get(
     "ANTIGRAVITY_CUSTOM_MODELS",
@@ -606,19 +606,22 @@ def main():
         threading.Thread(target=work, daemon=True).start()
 
     def do_test_model():
-        url, key = url_var.get().strip(), key_var.get().strip()
-        if not url:
-            messagebox.showwarning("缺链接", "先填 API 链接")
-            return
-        model_id = ""
+        # 用选中模型自己保存的链接和协议测试；密钥读不出加密值，用上面填的。
+        key = key_var.get().strip()
+        model_id, url, fmt = "", "", "openai"
         names = selected_names()
         if names:
             for m in state["work"]["models"]:
                 if m.get("name") == names[0]:
                     model_id = m.get("externalModelName", "")
+                    url = m.get("apiUrl", "")
+                    fmt = m.get("apiFormat") or "openai"
                     break
         if not model_id:
             messagebox.showwarning("没选模型", "先在下方模型列表里选中一个模型再测试")
+            return
+        if not url:
+            messagebox.showwarning("缺链接", "这个模型没有保存 API 链接")
             return
         if not key and not messagebox.askyesno(
                 "没填密钥", "没填密钥（配置里的旧密钥读不出来）。本地无鉴权服务可继续，确定测试吗？"):
@@ -627,7 +630,7 @@ def main():
 
         def work():
             try:
-                ms, reply = test_model(url, key, current_format(), model_id)
+                ms, reply = test_model(url, key, fmt, model_id)
                 msg = f"模型 {model_id} 正常：耗时 {ms} ms，回复：{reply or '(空)'}"
             except Exception as e:
                 msg = f"模型 {model_id} 测试失败：{e}"
