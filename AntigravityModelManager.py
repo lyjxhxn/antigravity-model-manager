@@ -29,7 +29,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 CONFIG_PATH = Path(os.environ.get(
     "ANTIGRAVITY_CUSTOM_MODELS",
@@ -310,6 +310,18 @@ def update_models(data, external_ids, api_url="", api_key="",
     return count
 
 
+def validate_model_edit(models, target_name, display, model_id, url):
+    """编辑单个模型前的查重：显示名、(模型 ID, 链接) 都不能与其它模型撞。"""
+    for m in models:
+        if m.get("name") == target_name:
+            continue
+        if m.get("displayName") == display:
+            raise ValueError(f"显示名「{display}」已被其它模型占用")
+        if (m.get("externalModelName") == model_id
+                and normalize_url(m.get("apiUrl") or "") == normalize_url(url)):
+            raise ValueError(f"模型 {model_id} 在这个链接上已经存在")
+
+
 def remove_models(data, external_ids):
     if len(external_ids) >= len(data["models"]):
         raise ValueError("不能移除全部模型")
@@ -569,6 +581,7 @@ def main():
             if choice is None:
                 return
             use_empty_key = not choice
+        snapshot = copy.deepcopy(state["work"])
         try:
             ctx = parse_int(ctx_var.get(), "上下文大小")
             out = parse_int(out_var.get(), "最大输出")
@@ -589,6 +602,11 @@ def main():
                 use_empty_key=use_empty_key,
                 api_format=current_format(), provider=state["provider"]) if to_add else ([], [])
         except Exception as e:
+            # 移除已先行、添加后失败时整体回滚，避免待保存列表半改半不改。
+            state["work"] = snapshot
+            refresh_table()
+            refresh_checks()
+            set_dirty()
             messagebox.showerror("添加失败", str(e))
             return
         refresh_table()
@@ -698,14 +716,35 @@ def main():
                 status.set(f"已批量修改 {len(models)} 个模型的上下文/最大输出（待保存）。")
             else:
                 m = models[0]
-                if not ed_display.get().strip() or not ed_id.get().strip():
+                new_display = ed_display.get().strip()
+                new_id = ed_id.get().strip()
+                if not new_display or not new_id:
                     raise ValueError("显示名和模型 ID 不能为空")
-                m["displayName"] = ed_display.get().strip()
-                m["externalModelName"] = ed_id.get().strip()
+                new_url = (validate_url(ed_url.get().strip())
+                           if ed_url.get().strip() else (m.get("apiUrl") or ""))
+                validate_model_edit(state["work"]["models"], m.get("name"),
+                                    new_display, new_id, new_url)
+                use_empty_key = False
+                if (normalize_url(new_url) != normalize_url(m.get("apiUrl") or "")
+                        and not ed_key.get().strip()):
+                    # 与添加区同一道防线：只改链接不填密钥时，旧密钥会被发到新主机。
+                    choice = messagebox.askyesnocancel(
+                        "改了链接没填密钥",
+                        "你改了 API 链接但没填新密钥。直接保存的话，"
+                        "这个模型原来的密钥之后会被发送到新链接。\n\n"
+                        "是 = 确认沿用原密钥\n否 = 使用空密钥（本地无鉴权服务）\n"
+                        "取消 = 不修改")
+                    if choice is None:
+                        return
+                    use_empty_key = not choice
+                m["displayName"] = new_display
+                m["externalModelName"] = new_id
                 m["apiFormat"] = API_FORMATS.get(ed_format.get(), "openai")
-                if ed_url.get().strip():
-                    m["apiUrl"] = validate_url(ed_url.get().strip())
-                if ed_key.get().strip():
+                m["apiUrl"] = new_url
+                if use_empty_key:
+                    m["apiKey"] = ""
+                    m["encrypted"] = False
+                elif ed_key.get().strip():
                     m["apiKey"] = ed_key.get().strip()
                     m["encrypted"] = False
                 if ctx is not None:
